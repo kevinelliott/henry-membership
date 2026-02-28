@@ -1,41 +1,69 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { stripe } from '@/lib/stripe'
+import { createServerClient } from '@supabase/ssr'
+import { cookies } from 'next/headers'
 
-export async function POST(request: NextRequest) {
+export async function POST(req: NextRequest) {
   if (!stripe) {
     return NextResponse.json({ error: 'Stripe not configured' }, { status: 503 })
   }
 
-  try {
-    const body = await request.json()
-    const { tier_id, creator_id, member_email } = body
+  const body = await req.formData().catch(() => null)
+  let tierSlug: string | null = null
+  let creatorSlug: string | null = null
 
-    // In production, fetch the stripe_price_id from DB
-    // For now, create a simple checkout session
-    const session = await stripe.checkout.sessions.create({
-      mode: 'subscription',
-      customer_email: member_email,
-      line_items: [
-        {
-          price_data: {
-            currency: 'usd',
-            product_data: {
-              name: 'Membership',
-              metadata: { tier_id, creator_id },
-            },
-            unit_amount: 999, // placeholder, should fetch from DB
-            recurring: { interval: 'month' },
-          },
-          quantity: 1,
-        },
-      ],
-      metadata: { tier_id, creator_id, member_email },
-      success_url: `${process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'}/success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${process.env.NEXT_PUBLIC_SITE_URL || 'http://localhost:3000'}/`,
-    })
-
-    return NextResponse.json({ url: session.url })
-  } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 })
+  if (body) {
+    tierSlug = body.get('tierSlug') as string
+    creatorSlug = body.get('creatorSlug') as string
+  } else {
+    const json = await req.json().catch(() => ({}))
+    tierSlug = json.tierSlug
+    creatorSlug = json.creatorSlug
   }
+
+  if (!tierSlug || !creatorSlug) {
+    return NextResponse.json({ error: 'Missing tierSlug or creatorSlug' }, { status: 400 })
+  }
+
+  const cookieStore = await cookies()
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co',
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder-key',
+    { cookies: { getAll() { return cookieStore.getAll() }, setAll(s) { s.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } } }
+  )
+
+  const { data: profile } = await supabase
+    .from('profiles').select('id').eq('creator_slug', creatorSlug).single()
+
+  if (!profile) return NextResponse.json({ error: 'Creator not found' }, { status: 404 })
+
+  const { data: tier } = await supabase
+    .from('membership_tiers').select('*').eq('user_id', profile.id).eq('slug', tierSlug).single()
+
+  if (!tier) return NextResponse.json({ error: 'Tier not found' }, { status: 404 })
+
+  const origin = req.headers.get('origin') || 'http://localhost:3000'
+
+  let priceId = tier.stripe_price_id
+  if (!priceId) {
+    const price = await stripe.prices.create({
+      unit_amount: Math.round(tier.price_monthly * 100),
+      currency: 'usd',
+      recurring: { interval: 'month' },
+      product_data: { name: `${tier.name} — ${creatorSlug}` },
+    })
+    priceId = price.id
+    await supabase.from('membership_tiers').update({ stripe_price_id: priceId }).eq('id', tier.id)
+  }
+
+  const session = await stripe.checkout.sessions.create({
+    mode: 'subscription',
+    payment_method_types: ['card'],
+    line_items: [{ price: priceId, quantity: 1 }],
+    success_url: `${origin}/m/${creatorSlug}?success=1`,
+    cancel_url: `${origin}/m/${creatorSlug}`,
+    metadata: { tier_id: tier.id, creator_id: profile.id, creator_slug: creatorSlug },
+  })
+
+  return NextResponse.redirect(session.url!, 303)
 }
